@@ -239,6 +239,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     speed_t speed = force_baud ? baud : get_speed(g_real_fd);
+    fchmod(g_real_fd, 0666);
     close(g_real_fd);
 
     if (next_prx(g_pty1_path, sizeof(g_pty1_path)) < 0) {
@@ -265,12 +266,15 @@ int main(int argc, char **argv) {
     symlink(slaveA, g_orig_path);
     symlink(slaveB, g_pty2_path);
 
-    chmod(g_orig_path, 0666);
     fchmod(fd_pty1, 0666);
     fchmod(fd_pty2, 0666);
 
     set_raw(fd_pty1, speed);
     set_raw(fd_pty2, speed);
+
+    chmod(g_pty1_path, 0666);
+    chmod(g_pty2_path, 0666);
+    chmod(g_orig_path, 0666);
 
     printf("REAL=%s\nPTY_A=%s\nPTY_B=%s\nBAUD=%d\n",
            g_pty1_path, g_pty2_path, g_orig_path, speed);
