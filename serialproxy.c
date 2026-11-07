@@ -69,32 +69,79 @@
 #include <dirent.h>
 #include <sys/file.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include "service_watchdog.h"
 
 #define BUF_SIZE 4096
 
 static char g_orig_path[64];
 static char g_pty1_path[64];
 static char g_pty2_path[64];
-static dev_t g_rdev;
-static mode_t g_mode;
-static int g_real_fd = -1;
+
+static volatile int g_real_fd = -1;
+static volatile int fd_pty1;
+static volatile int fd_pty2;
+static volatile int lock_fd;
 
 static volatile sig_atomic_t g_exit = 0;
 
-static void on_signal(int sig) {
-    (void) sig;
-    g_exit = 1;
+/* ---------- global dynamic string array ---------- */
+typedef struct {
+    char **items;
+    size_t len, cap;
+} strvec;
+
+static strvec g_kill_list;              /* zero-initialised = empty */
+
+static int sv_contains(const strvec *v, const char *s) {
+    for (size_t i = 0; i < v->len; i++)
+        if (strcmp(v->items[i], s) == 0) return 1;
+    return 0;
 }
 
-static void setup_signals(void) {
-    struct sigaction sa;
-    sa.sa_handler = on_signal;
-    sigfillset(&sa.sa_mask);
+static int sv_push(strvec *v, const char *s) {
+    if (v->len == v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 8;
+        char **n = realloc(v->items, ncap * sizeof *n);
+        if (!n) return -1;
+        v->items = n;
+        v->cap = ncap;
+    }
+    char *copy = strdup(s);
+    if (!copy) return -1;
+    v->items[v->len++] = copy;
+    return 0;
+}
 
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGQUIT, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
+static void sv_free(strvec *v) {
+    for (size_t i = 0; i < v->len; i++) free(v->items[i]);
+    free(v->items);
+    v->items = NULL;
+    v->len = v->cap = 0;
+}
+
+/* ---------- pkill wrapper (no shell) ---------- */
+static int run_pkill(const char *name) {
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        execlp("pkill", "pkill", "-9", "-x", "--", name, (char *) NULL);
+        _exit(127);
+    }
+    int status;
+    if (waitpid(child, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* ---------- runs automatically at exit() / return from main ---------- */
+static void kill_listed_processes(void) {
+    for (size_t i = 0; i < g_kill_list.len; i++) {
+        int rc = run_pkill(g_kill_list.items[i]);
+        if (rc > 1) {
+            fprintf(stderr, "pkill failed for '%s' (rc=%d)\n",
+                    g_kill_list.items[i], rc);
+        }
+    }
 }
 
 static void recover_by_scan(const char *orig_path) {
@@ -148,6 +195,9 @@ static void cleanup(void) {
         unlink(g_orig_path);
         rename(g_pty1_path, g_orig_path);
     }
+
+    kill_listed_processes();
+    sv_free(&g_kill_list);
 }
 
 static int next_prx(char *out, size_t len) {
@@ -205,19 +255,91 @@ static int acquire_lock(void) {
     return fd;  // keep fd open for lifetime
 }
 
+static int write_status(int lock_fd, const char *real, const char *pty_a,
+                        const char *pty_b, speed_t baud) {
+    char buf[256];
+    int len = snprintf(buf, sizeof(buf),
+                       "REAL=%s\nPTY_A=%s\nPTY_B=%s\nBAUD=%d\n",
+                       real, pty_a, pty_b, baud);
+    if (len < 0 || (size_t) len >= sizeof(buf))
+        return -1;
+
+    if (ftruncate(lock_fd, 0) < 0)
+        return -2;
+    if (lseek(lock_fd, 0, SEEK_SET) < 0)
+        return -3;
+
+    write(lock_fd, buf, (size_t) len);
+    return 0;
+}
+
+static void on_signal(int sig) {
+    g_exit = 1;
+
+    service_watchdog_stop();
+
+    close(fd_pty1);
+    close(fd_pty2);
+    close(lock_fd);
+
+    cleanup();
+    (void) sig;
+}
+
+static void setup_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigfillset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    int sigs[] = {SIGINT, SIGTERM, SIGQUIT, SIGHUP};
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) {
+        if (sigaction(sigs[i], &sa, NULL) == -1)
+            perror("sigaction");
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 3) {
-        fprintf(stderr, "usage: %s <real_dev> [baud]\n", argv[0]);
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <real_dev> [baud] [service] [k:FWReader]\n", argv[0]);
         return 1;
     }
+
     signal(SIGPIPE, SIG_IGN);
     const char *orig = argv[1];
-    int force_baud = (argc == 3);
-    int baud = force_baud ? atoi(argv[2]) : 0;
+    int baud = 0;
+    const char *service = NULL;
+
+    for (int i = 2; i < argc; i++) {
+        if (strchr(argv[i], '/')) {
+            service = argv[i];
+        } else if (strncmp(argv[i], "k:", 2) == 0) {
+            const char *name = argv[i] + 2;
+            if (!*name) continue;
+
+            if (strlen(name) > 15) {
+                fprintf(stderr, "warning: '%s' > 15 chars; pkill -x compares "
+                                "against the truncated comm name\n", name);
+            }
+
+            if (!sv_contains(&g_kill_list, name) &&
+                sv_push(&g_kill_list, name) < 0)
+                perror("sv_push");
+        } else {
+            char *end;
+            long v = strtol(argv[i], &end, 10);
+            if (*end != '\0' || v <= 0) {
+                fprintf(stderr, "invalid baud rate: %s\n", argv[i]);
+                return 1;
+            }
+            baud = (int) v;
+        }
+    }
 
     recover_by_scan(orig);
 
-    int lock_fd = acquire_lock();
+    lock_fd = acquire_lock();
     if (lock_fd < 0) {
         perror("locked");
         return 1;
@@ -229,8 +351,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    g_rdev = st.st_rdev;
-    g_mode = st.st_mode;
     strncpy(g_orig_path, orig, sizeof(g_orig_path));
 
     g_real_fd = open(orig, O_RDWR | O_NOCTTY);
@@ -238,7 +358,7 @@ int main(int argc, char **argv) {
         perror("open");
         return 1;
     }
-    speed_t speed = force_baud ? baud : get_speed(g_real_fd);
+    speed_t speed = baud ? baud : get_speed(g_real_fd);
     fchmod(g_real_fd, 0666);
     close(g_real_fd);
 
@@ -256,8 +376,8 @@ int main(int argc, char **argv) {
     }
 
     char slaveA[64], slaveB[64];
-    int fd_pty1 = create_pty(slaveA, sizeof(slaveA));
-    int fd_pty2 = create_pty(slaveB, sizeof(slaveB));
+    fd_pty1 = create_pty(slaveA, sizeof(slaveA));
+    fd_pty2 = create_pty(slaveB, sizeof(slaveB));
     if (fd_pty1 < 0 || fd_pty2 < 0) {
         perror("pty");
         return 1;
@@ -276,20 +396,29 @@ int main(int argc, char **argv) {
     chmod(g_pty2_path, 0666);
     chmod(g_orig_path, 0666);
 
-    printf("REAL=%s\nPTY_A=%s\nPTY_B=%s\nBAUD=%d\n",
-           g_pty1_path, g_pty2_path, g_orig_path, speed);
+    if (write_status(lock_fd, g_pty1_path, g_pty2_path, g_orig_path, speed) < 0) {
+        perror("status");
+    }
     fflush(stdout);
 
     setup_signals();
 
-    //Uncomment following block if wanting to run asynchronously
-    /*pid_t pid = fork();
+    kill_listed_processes();
+
+    printf("Ready\n");
+
+    //Uncomment following block if wanting to run asynchronous
+    /* pid_t pid = fork();
     if (pid == -1) {
         perror("fork");
         return 1;
     } else if (pid != 0) {
         return 0;
-    }*/
+    } */
+
+    if (service && service_watchdog_start(service, 5) != 0) {
+        fprintf(stderr, "could not start service watchdog\n");
+    }
 
     unsigned char buf[BUF_SIZE];
     while (!g_exit) {
@@ -319,9 +448,5 @@ int main(int argc, char **argv) {
         }
     }
 
-    close(fd_pty1);
-    close(fd_pty2);
-    close(lock_fd);
-    cleanup();
     return 0;
 }
